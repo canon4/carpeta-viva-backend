@@ -49,6 +49,88 @@ def _json_default(valor):
     return str(valor)
 
 
+ETIQUETAS_NIVEL = {
+    "general": "Reporte general",
+    "zona": "Reporte por zona",
+    "menor": "Reporte del menor",
+    "madre": "Reporte de la madre sustituta",
+}
+
+ETIQUETAS_ROL = {
+    Rol.ADMIN.value: "Administrador",
+    Rol.COORDINADOR.value: "Coordinador",
+    Rol.MADRE.value: "Madre sustituta",
+    Rol.PROFESIONAL.value: "Profesional",
+    Rol.DEFENSOR.value: "Defensor de familia",
+    Rol.AUDITOR.value: "Auditor",
+}
+
+
+def _etiqueta_campo(campo: str) -> str:
+    texto = campo.replace("_", " ").strip()
+    return texto[:1].upper() + texto[1:] if texto else texto
+
+
+def _formatear_valor(valor) -> str:
+    if isinstance(valor, bool):
+        return "Sí" if valor else "No"
+    if valor is None or valor == "":
+        return "Sin dato"
+    if isinstance(valor, list):
+        if not valor:
+            return "Ninguno"
+        if isinstance(valor[0], dict):
+            return "; ".join(" - ".join(f"{k}: {v}" for k, v in item.items()) for item in valor)
+        return ", ".join(str(v) for v in valor)
+    return str(valor)
+
+
+def _secciones_de(datos: dict) -> list[tuple[str, list[tuple[str, str]]]]:
+    """Agrupa los campos del reporte para el PDF: cada diccionario anidado (p. ej.
+    `documentos_por_categoria`) se vuelve su propia sección con encabezado; el resto de campos
+    sueltos quedan juntos en "Datos generales". Mismos datos que el JSON, solo reordenados para
+    que se lean como un informe y no como un volcado de campos."""
+    generales: list[tuple[str, str]] = []
+    secciones: list[tuple[str, list[tuple[str, str]]]] = []
+    for clave, valor in datos.items():
+        if isinstance(valor, dict):
+            secciones.append(
+                (_etiqueta_campo(clave), [(_etiqueta_campo(k), _formatear_valor(v)) for k, v in valor.items()])
+            )
+        else:
+            generales.append((_etiqueta_campo(clave), _formatear_valor(valor)))
+    resultado = []
+    if generales:
+        resultado.append(("Datos generales", generales))
+    resultado.extend(secciones)
+    return resultado
+
+
+def _sujeto_informe(session: Session, nivel: str, cuerpo) -> str | None:
+    """De quién o qué trata el informe (no quién lo generó), para el encabezado del PDF."""
+    try:
+        if nivel == "menor":
+            from app.modules.menores.models import Menor
+
+            m = session.get(Menor, cuerpo.menor_id)
+            return f"{m.nombres} {m.apellidos}" if m else None
+        if nivel == "madre":
+            from app.modules.madres.models import MadreSustituta
+
+            madre = session.get(MadreSustituta, cuerpo.madre_id)
+            return f"{madre.nombres} {madre.apellidos}" if madre else None
+        if nivel in ("zona", "general") and cuerpo.zona_id is not None:
+            from app.modules.zonas_hogares.models import Zona
+
+            zona = session.get(Zona, cuerpo.zona_id)
+            return f"Zona: {zona.nombre}" if zona else None
+        if nivel == "general":
+            return "Todas las zonas"
+    except Exception:
+        return None
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Autorización por nivel
 # ---------------------------------------------------------------------------
@@ -288,23 +370,32 @@ def reporte_madre(session: Session, usuario, madre_id: uuid.UUID) -> ReporteMadr
 # Exportación
 # ---------------------------------------------------------------------------
 
-def _generar_contenido(nivel: str, cuerpo, formato: str, filtros: dict) -> bytes:
+def _generar_contenido(
+    nivel: str,
+    cuerpo,
+    formato: str,
+    filtros: dict,
+    *,
+    usuario=None,
+    generado_en: datetime | None = None,
+    sujeto: str | None = None,
+) -> bytes:
     if formato == "json":
         datos = cuerpo.model_dump() if hasattr(cuerpo, "model_dump") else cuerpo
         return json.dumps(datos, default=_json_default, ensure_ascii=False, indent=2).encode("utf-8")
 
     datos = cuerpo.model_dump() if hasattr(cuerpo, "model_dump") else cuerpo
-    filas: list[tuple[str, str]] = []
-    for clave, valor in datos.items():
-        if isinstance(valor, dict):
-            for subclave, subvalor in valor.items():
-                filas.append((f"{clave}.{subclave}", str(subvalor)))
-        elif isinstance(valor, list):
-            filas.append((clave, "; ".join(str(v) for v in valor)))
-        else:
-            filas.append((clave, str(valor)))
 
     if formato == "csv":
+        filas: list[tuple[str, str]] = []
+        for clave, valor in datos.items():
+            if isinstance(valor, dict):
+                for subclave, subvalor in valor.items():
+                    filas.append((f"{clave}.{subclave}", str(subvalor)))
+            elif isinstance(valor, list):
+                filas.append((clave, "; ".join(str(v) for v in valor)))
+            else:
+                filas.append((clave, str(valor)))
         buffer = io.StringIO()
         writer = csv.writer(buffer)
         writer.writerow(["campo", "valor"])
@@ -314,24 +405,54 @@ def _generar_contenido(nivel: str, cuerpo, formato: str, filtros: dict) -> bytes
     if formato == "pdf":
         from fpdf import FPDF
 
+        generado_en = generado_en or datetime.now(timezone.utc)
+        rol_etiqueta = ETIQUETAS_ROL.get(getattr(usuario, "rol", None), getattr(usuario, "rol", "Desconocido"))
+        generado_por = getattr(usuario, "email", "Desconocido")
+
         pdf = FPDF()
         pdf.add_page()
-        pdf.set_font("Helvetica", "B", 14)
-        pdf.cell(0, 10, f"Reporte Carpeta Viva - nivel {nivel}", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font("Helvetica", "B", 16)
+        pdf.cell(0, 10, "Carpeta Viva", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font("Helvetica", "B", 13)
+        pdf.cell(0, 8, ETIQUETAS_NIVEL.get(nivel, f"Reporte - {nivel}"), new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(1)
+
+        # Encabezado del informe: de quién/qué trata, quién lo generó y cuándo.
         pdf.set_font("Helvetica", size=10)
+        pdf.set_text_color(90, 90, 90)
+        if sujeto:
+            pdf.set_x(pdf.l_margin)
+            pdf.cell(0, 6, f"Sobre: {sujeto}", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_x(pdf.l_margin)
+        pdf.cell(0, 6, f"Generado el {generado_en.strftime('%d/%m/%Y a las %H:%M')}", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_x(pdf.l_margin)
+        pdf.cell(0, 6, f"Generado por: {generado_por} ({rol_etiqueta})", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_text_color(0, 0, 0)
+        pdf.ln(2)
+        pdf.set_draw_color(200, 200, 200)
+        pdf.line(pdf.l_margin, pdf.get_y(), pdf.w - pdf.r_margin, pdf.get_y())
+        pdf.ln(4)
+
+        for titulo_seccion, campos in _secciones_de(datos):
+            pdf.set_x(pdf.l_margin)
+            pdf.set_font("Helvetica", "B", 11)
+            pdf.cell(0, 8, titulo_seccion, new_x="LMARGIN", new_y="NEXT")
+            pdf.set_font("Helvetica", size=10)
+            for etiqueta, valor in campos:
+                pdf.set_x(pdf.l_margin)
+                pdf.multi_cell(pdf.epw, 7, f"{etiqueta}: {valor}", new_x="LMARGIN", new_y="NEXT")
+            pdf.ln(2)
+
+        pdf.set_font("Helvetica", "I", 8)
+        pdf.set_text_color(130, 130, 130)
         pdf.set_x(pdf.l_margin)
         pdf.multi_cell(
             pdf.epw,
-            8,
-            f"Filtros: {json.dumps(filtros, default=_json_default, ensure_ascii=False)}",
+            5,
+            "Documento generado automáticamente por Carpeta Viva a partir de datos sintéticos de demostración.",
             new_x="LMARGIN",
             new_y="NEXT",
         )
-        pdf.ln(2)
-        for campo, valor in filas:
-            texto = f"{campo}: {valor}"
-            pdf.set_x(pdf.l_margin)
-            pdf.multi_cell(pdf.epw, 7, texto, new_x="LMARGIN", new_y="NEXT")
         return bytes(pdf.output())
 
     raise ValueError(f"Formato no soportado: {formato}")
@@ -374,7 +495,11 @@ def exportar_informe(session: Session, usuario, datos: ExportarRequest) -> Infor
     # sensibles quedaron incluidas, para revalidar exactamente eso al descargar.
     filtros["secciones_incluidas"] = secciones_incluidas
 
-    contenido = _generar_contenido(datos.nivel, cuerpo, datos.formato, filtros)
+    generado_en = datetime.now(timezone.utc)
+    sujeto = _sujeto_informe(session, datos.nivel, cuerpo)
+    contenido = _generar_contenido(
+        datos.nivel, cuerpo, datos.formato, filtros, usuario=usuario, generado_en=generado_en, sujeto=sujeto
+    )
     referencia, _hash = almacenamiento.guardar(usuario.id, uuid.uuid4(), 1, contenido)
 
     informe = InformeGenerado(
@@ -383,6 +508,7 @@ def exportar_informe(session: Session, usuario, datos: ExportarRequest) -> Infor
         filtros=filtros,
         formato=datos.formato,
         referencia_archivo=referencia,
+        generado_en=generado_en,
     )
     informe = InformeGeneradoRepository(session).crear(informe)
     registrar_acceso(session, accion="informe_exportado", usuario_id=usuario.id, recurso=str(informe.id))
