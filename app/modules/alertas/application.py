@@ -41,6 +41,14 @@ def _resolver_destinatarios(session: Session, menor_id: uuid.UUID, tipo: str) ->
     asignaciones_prof = profesionales_asignados_a_menor(session, menor_id)
     destinatarios: set[uuid.UUID] = set()
 
+    if tipo == "indexacion_pendiente":
+        # Corrección: es una falla operativa del pipeline de IA, no un asunto del menor — nunca
+        # debe llegarle a la madre ni al profesional/defensor, que no pueden hacer nada al
+        # respecto. Solo admin (ver `_generar_indexacion_pendiente_automaticas`).
+        from app.modules.auth.application import usuarios_por_rol
+
+        return [u.id for u in usuarios_por_rol(session, Rol.ADMIN.value)]
+
     if tipo == "evasion":
         for mp in asignaciones_prof:
             if mp.rol_asignado in ROLES_DESTINATARIOS_EVASION:
@@ -170,7 +178,7 @@ def _puede_ver_alerta(session: Session, usuario, alerta: Alerta) -> bool:
         return True
     if alerta.generada_por is not None and usuario.id == alerta.generada_por:
         return True
-    if rol == Rol.COORDINADOR.value:
+    if rol == Rol.COORDINADOR.value and alerta.tipo != "indexacion_pendiente":
         return _coordinador_ve_menor(session, usuario, alerta.menor_id)
     return False
 
@@ -457,10 +465,15 @@ def panel(session: Session, usuario) -> list[Alerta]:
     rol = usuario.rol
     activas = AlertaRepository(session).listar(estado="activa")
 
+    # indexacion_pendiente es una falla operativa del pipeline de IA (ver
+    # `_generar_indexacion_pendiente_automaticas`), nunca un asunto del menor: solo admin la ve,
+    # sin importar la zona o asignación de quien consulta.
+    visibles_no_admin = [a for a in activas if a.tipo != "indexacion_pendiente"]
+
     if rol == Rol.ADMIN.value:
         alertas = activas
     elif rol == Rol.COORDINADOR.value:
-        alertas = [a for a in activas if _coordinador_ve_menor(session, usuario, a.menor_id)]
+        alertas = [a for a in visibles_no_admin if _coordinador_ve_menor(session, usuario, a.menor_id)]
     elif rol in (Rol.PROFESIONAL.value, Rol.DEFENSOR.value):
         from app.modules.profesionales.application import menores_asignados_a_profesional, profesional_de_usuario
 
@@ -469,7 +482,7 @@ def panel(session: Session, usuario) -> list[Alerta]:
             alertas = []
         else:
             menor_ids = {mp.menor_id for mp in menores_asignados_a_profesional(session, profesional.id)}
-            alertas = [a for a in activas if a.menor_id in menor_ids]
+            alertas = [a for a in visibles_no_admin if a.menor_id in menor_ids]
     else:
         alertas = []
 
