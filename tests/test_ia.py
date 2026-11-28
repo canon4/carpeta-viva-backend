@@ -213,16 +213,17 @@ def test_sin_menor_ni_hogar_pide_identificacion_y_no_llama_al_proveedor_llm(clie
 
     # Sin menor_id ni hogar_id, y sin ningún nombre reconocible en la pregunta: aunque haya
     # fragmentos permitidos para este profesional, no se busca entre todos a la vez (mezclaría
-    # datos de varios NNA) — se pide identificar al menor, sin llamar al proveedor de LLM.
+    # datos de varios NNA). Como sí hay hechos agregados del sistema (conteo de NNA en el hogar
+    # visible para este profesional), se responde con esos en vez de pedir identificación.
     fake = ProveedorLLMFalso()
     with session_factory() as session:
         consulta = consultar(
-            session, usuario_prof, ConsultaCreate(pregunta="¿Qué documentos faltan por revisar?"), proveedor_llm=fake
+            session, usuario_prof, ConsultaCreate(pregunta="¿Cuántos niños hay en el hogar?"), proveedor_llm=fake
         )
-        assert consulta.sin_resultado is True
-        assert consulta.respuesta == MENSAJE_PIDE_IDENTIFICACION
-        assert consulta.fragmentos_usados == []
-    assert fake.llamadas == 0
+        assert consulta.sin_resultado is False
+        assert consulta.respuesta != MENSAJE_PIDE_IDENTIFICACION
+        assert any(f["categoria"] == "sistema" for f in consulta.fragmentos_usados)
+    assert fake.llamadas == 1
 
     # Con el menor identificado por el selector, la consulta sí busca y responde con fuente.
     fake2 = ProveedorLLMFalso()

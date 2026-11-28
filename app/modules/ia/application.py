@@ -210,6 +210,51 @@ def _candidatos_permitidos(session: Session, usuario, menor_id: uuid.UUID | None
     return [f for f in candidatos if _fragmento_autorizado_y_vigente(session, usuario, f)]
 
 
+def _hechos_sistema(session: Session, usuario) -> list[str]:
+    """Hechos agregados propios del sistema (conteos, no contenido de expediente), en el mismo
+    ámbito que `_hogares_permitidos_ids`/`_menores_permitidos_ids`, para preguntas de tipo
+    "¿cuántos niños hay en los hogares?" que no se responden con un fragmento de documento. Se
+    amplía aquí si hace falta cubrir otros conteos del sistema."""
+    from app.modules.asignaciones.application import vigente_de_menor
+    from app.modules.madres.models import MadreSustituta
+    from app.modules.menores.application import listar_menores
+    from app.modules.zonas_hogares.models import HogarSustituto, Zona
+
+    if usuario.rol == Rol.AUDITOR.value:
+        return []
+
+    hogar_ids = _hogares_permitidos_ids(session, usuario)
+    if not hogar_ids:
+        return []
+
+    conteo: dict[uuid.UUID, int] = {hogar_id: 0 for hogar_id in hogar_ids}
+    for menor in listar_menores(session, usuario):
+        vigente = vigente_de_menor(session, menor.id)
+        if vigente is not None and vigente.hogar_id in conteo:
+            conteo[vigente.hogar_id] += 1
+
+    lineas: list[str] = []
+    total = 0
+    for hogar_id in sorted(conteo, key=str):
+        hogar = session.get(HogarSustituto, hogar_id)
+        if hogar is None:
+            continue
+        zona = session.get(Zona, hogar.zona_id)
+        madre = session.get(MadreSustituta, hogar.madre_id) if hogar.madre_id else None
+        etiqueta = f"hogar de {madre.nombres} {madre.apellidos}" if madre else f"hogar {str(hogar_id)[:8]}"
+        cantidad = conteo[hogar_id]
+        total += cantidad
+        lineas.append(f"- {etiqueta} ({zona.nombre if zona else 'zona desconocida'}): {cantidad} NNA actualmente.")
+
+    if not lineas:
+        return []
+    lineas.append(f"- Total en los hogares visibles para este usuario: {total} NNA.")
+    return [
+        "Conteo actual de niños, niñas y adolescentes (NNA) por hogar, entre los hogares visibles "
+        "para este usuario:\n" + "\n".join(lineas)
+    ]
+
+
 def _top_fragmentos(embedding_consulta: list[float], fragmentos: list[FragmentoDocumento], k: int = 5) -> list[FragmentoDocumento]:
     puntuados = [(similitud_coseno(embedding_consulta, f.embedding), f) for f in fragmentos]
     puntuados.sort(key=lambda par: -par[0])
@@ -253,12 +298,14 @@ def _generar_respuesta_con_citas(
     *,
     pregunta: str,
     fragmentos: list[FragmentoDocumento],
+    datos_sistema: list[str] | None = None,
     instrucciones_extra: str | None = None,
     proveedor_llm: ProveedorLLM | None = None,
 ) -> tuple[str, list[dict], list[CitaOut], str, str]:
     """Núcleo compartido por `consultar`/`resumen_menor`/`resumen_documento`/`apoyo_redaccion`:
     seudonimiza, llama al proveedor de LLM configurado y restituye los datos reales antes de
-    devolver la respuesta (sección 1.5, pasos 6 a 8)."""
+    devolver la respuesta (sección 1.5, pasos 6 a 8). `datos_sistema` son hechos agregados del
+    propio sistema (ver `_hechos_sistema`), citados como una fuente más junto a los documentos."""
     indice_nombres = construir_indice_entidades_conocidas(session)
 
     contexto_partes: list[str] = []
@@ -266,6 +313,31 @@ def _generar_respuesta_con_citas(
     fragmentos_usados: list[dict] = []
     mapa_nombres: dict[str, str] = {}
     mapa_patrones: dict[str, str] = {}
+
+    for texto_hecho in datos_sistema or []:
+        texto_sin_nombres, mapa_n = seudonimizar_nombres_conocidos(texto_hecho, indice_nombres)
+        texto_sin_patrones, mapa_p = seudonimizar_por_patron(texto_sin_nombres)
+        mapa_nombres.update(mapa_n)
+        mapa_patrones.update(mapa_p)
+
+        marcador_cita = "[datos del sistema]"
+        contexto_partes.append(f"Fuente {marcador_cita}:\n{texto_sin_patrones}")
+        citas.append(
+            CitaOut(documento_id=None, reporte_id=None, version=0, categoria="sistema", fecha="", texto=marcador_cita, titulo="Datos del sistema")
+        )
+        fragmentos_usados.append(
+            {
+                "fragmento_id": None,
+                "documento_id": None,
+                "reporte_id": None,
+                "version_documento": 0,
+                "titulo": "Datos del sistema",
+                "categoria": "sistema",
+                "fecha": "",
+                "modulo": "",
+                "ruta": "",
+            }
+        )
 
     for fragmento in fragmentos:
         texto_sin_nombres, mapa_n = seudonimizar_nombres_conocidos(fragmento.texto, indice_nombres)
@@ -367,22 +439,30 @@ def consultar(session: Session, usuario, datos: ConsultaCreate, *, proveedor_llm
 
     t0 = time.monotonic()
     settings = get_settings()
+    hechos_sistema = _hechos_sistema(session, usuario)
 
     menor_id = datos.menor_id
     hogar_id = datos.hogar_id
     aviso_identificacion = ""
+    # Si el pedido ya trae `menor_id`/`hogar_id` (selector "Sobre"), o el nombre se resuelve a un
+    # único NNA concreto, la pregunta queda acotada a ese expediente: sin documentos propios, se
+    # responde "sin resultado" aunque haya hechos agregados del sistema (no se cambia de tema).
+    acotada_a_un_expediente = menor_id is not None or hogar_id is not None
 
     if menor_id is None and hogar_id is None:
         # Regla del chat: sin menor ni hogar elegido no se busca entre todos los expedientes a la
         # vez (mezclaría datos de varios NNA en una sola respuesta). Primero se intenta identificar
         # al menor por el nombre o la cédula ya mencionados en la propia pregunta (en la práctica,
         # para la madre, entre los 5 o 6 de su propio hogar) — solo si sigue sin ser evidente se
-        # pide identificación o, si hay más de uno, se pide desambiguar.
+        # pide identificación o, si hay más de uno, se pide desambiguar. Si no se identifica a
+        # nadie en particular pero hay hechos agregados del sistema (conteos, etc.), se responde
+        # con esos en vez de pedir identificación (preguntas de tipo "¿cuántos niños hay...?").
         candidatos_nombre = _candidatos_por_nombre(session, usuario, datos.pregunta)
         if len(candidatos_nombre) == 1:
             encontrado = candidatos_nombre[0]
             menor_id = encontrado.id
             aviso_identificacion = f"(Entendido: pregunta por {encontrado.nombres} {encontrado.apellidos}.)\n\n"
+            acotada_a_un_expediente = True
         elif len(candidatos_nombre) > 1:
             nombres = ", ".join(f"{m.nombres} {m.apellidos}" for m in candidatos_nombre[:5])
             mensaje = (
@@ -392,7 +472,7 @@ def consultar(session: Session, usuario, datos: ConsultaCreate, *, proveedor_llm
             return _consulta_sin_busqueda(
                 session, usuario, datos, settings, t0, mensaje=mensaje, accion="ia_consulta_nombre_ambiguo"
             )
-        else:
+        elif not hechos_sistema:
             return _consulta_sin_busqueda(
                 session,
                 usuario,
@@ -403,9 +483,9 @@ def consultar(session: Session, usuario, datos: ConsultaCreate, *, proveedor_llm
                 accion="ia_consulta_requiere_identificacion",
             )
 
-    permitidos = _candidatos_permitidos(session, usuario, menor_id, hogar_id)
+    permitidos = _candidatos_permitidos(session, usuario, menor_id, hogar_id) if acotada_a_un_expediente else []
 
-    if not permitidos:
+    if not permitidos and (acotada_a_un_expediente or not hechos_sistema):
         return _consulta_sin_busqueda(
             session,
             usuario,
@@ -418,10 +498,9 @@ def consultar(session: Session, usuario, datos: ConsultaCreate, *, proveedor_llm
             hogar_id=hogar_id,
         )
 
-    embedding_pregunta = calcular_embedding(datos.pregunta)
-    top = _top_fragmentos(embedding_pregunta, permitidos, k=5)
+    top = _top_fragmentos(calcular_embedding(datos.pregunta), permitidos, k=5) if permitidos else []
     respuesta_texto, fragmentos_usados, _citas, modelo, proveedor = _generar_respuesta_con_citas(
-        session, pregunta=datos.pregunta, fragmentos=top, proveedor_llm=proveedor_llm
+        session, pregunta=datos.pregunta, fragmentos=top, datos_sistema=hechos_sistema, proveedor_llm=proveedor_llm
     )
     respuesta_texto = aviso_identificacion + respuesta_texto
 
@@ -497,10 +576,6 @@ def _a_metadatos_out(consulta: IaConsulta) -> ConsultaMetadatosOut:
 
 def listar_consultas(session: Session, usuario) -> list[ConsultaOut] | list[ConsultaMetadatosOut]:
     rol = usuario.rol
-    if rol == Rol.ADMIN.value:
-        crudo = IaConsultaRepository(session).listar_todas()
-        registrar_acceso(session, accion="ia_consultas_listadas_admin", usuario_id=usuario.id)
-        return [_a_consulta_out(c, vigente=True) for c in crudo]
     if rol == Rol.AUDITOR.value:
         crudo = IaConsultaRepository(session).listar_todas()
         registrar_acceso(session, accion="ia_consultas_listadas_auditor", usuario_id=usuario.id)
@@ -517,9 +592,6 @@ def obtener_consulta(session: Session, usuario, consulta_id: uuid.UUID) -> Consu
         raise no_encontrado("Consulta no encontrada")
 
     rol = usuario.rol
-    if rol == Rol.ADMIN.value:
-        registrar_acceso(session, accion="ia_consulta_consultada_admin", usuario_id=usuario.id, recurso=str(consulta_id))
-        return _a_consulta_out(consulta, vigente=True)
     if rol == Rol.AUDITOR.value:
         registrar_acceso(session, accion="ia_consulta_consultada_auditor", usuario_id=usuario.id, recurso=str(consulta_id))
         return _a_metadatos_out(consulta)
