@@ -13,7 +13,7 @@ plano se pierde a medias y se reintenta, no debe duplicar fragmentos de la misma
 
 `IaConsulta` es la auditoría obligatoria de cada respuesta del asistente (ADR-0002 punto 7).
 `respuesta` contiene datos reales ya restituidos: es contenido de expediente, no un metadato
-(`auditor` no debe leer `pregunta`/`respuesta` en texto completo — regla de la capa de
+(`auditor` no debe leer `pregunta`/`respuesta` en texto completo — regla de la capa de 
 aplicación, no de este modelo). La revalidación de acceso al leer el propio historial
 (sección 1.4, hueco corregido por seguridad) también es responsabilidad de la capa de
 aplicación, no de este modelo de datos.

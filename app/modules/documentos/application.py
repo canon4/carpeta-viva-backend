@@ -306,6 +306,26 @@ def listar_documentos(
     return resultado
 
 
+def catalogo_para_ia(
+    session: Session, usuario, *, menor_ids: set[uuid.UUID], hogar_ids: set[uuid.UUID], limite: int = 40
+) -> list[Documento]:
+    """Uso interno del asistente de IA: metadatos (título, categoría, fecha, estado) de los
+    documentos que el usuario puede ver, con la misma regla que la lista de Gestión Documental.
+    Excluye las subidas reservadas de la madre (ADR-0018). No registra auditoría propia: la
+    consulta de IA ya queda auditada."""
+    repo = DocumentoRepository(session)
+    candidatos: dict[uuid.UUID, Documento] = {}
+    for menor_id in menor_ids:
+        for d in repo.listar(menor_id=menor_id):
+            candidatos[d.id] = d
+    for hogar_id in hogar_ids:
+        for d in repo.listar(hogar_id=hogar_id):
+            candidatos[d.id] = d
+    visibles = [d for d in candidatos.values() if _puede_ver_documento(session, usuario, d)]
+    visibles.sort(key=lambda d: d.created_at, reverse=True)
+    return visibles[:limite]
+
+
 def _es_subida_reservada_propia(session: Session, usuario, documento: Documento) -> bool:
     """Documento de un menor que la madre creó y aún puede ver en su hogar (si el menor sale del
     hogar se le oculta todo, RF7), pero cuya sección no tiene habilitada."""
